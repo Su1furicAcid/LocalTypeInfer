@@ -1,0 +1,311 @@
+struct Var {
+  name: String
+} derive(Show, Eq, Hash)
+
+// Type ::= 
+//         X
+//         Top
+//         Bot
+//         All(X~)T~ -> T
+enum Type {
+  TyVar(Var)
+  TyTop
+  TyBot
+  TyFun(Array[Var], Array[Type], Type)
+} derive(Show, Eq, Hash)
+
+// Expr ::= 
+//         X
+//         fun[X~](x~:T~)e
+//         e[T~](e~)
+enum Expr {
+  EVar(Var)
+  EAbs(Array[Var], Array[(Var, Type)], Expr)
+  EApp(Expr, Array[Type], Array[Expr])
+  EAppI(Expr, Array[Expr]) 
+} derive(Show, Eq, Hash)
+
+fn subtype(x: Type, y: Type) -> Bool {
+  match (x, y) {
+    (_, TyTop) => true // T <: Top
+    (TyBot, _) => true // Bot <: T
+    (TyFun(_, r, s), TyFun(_, t, u)) => subtype(s, u) && subtypes(t, r) // S <: U, T~ <: R~ then All(X~)R~ -> S <: All(X~)T~ -> U 
+    _ => false
+  }
+}
+
+fn subtypes(x: Array[Type], y: Array[Type]) -> Bool {
+  if (x.length() != y.length()) { return false }
+  loop (x[:], y[:]) {
+    ([xi, ..xl], [yi, ..yl]) => {
+      if (!subtype(xi, yi)) { return false }
+        continue (xl, yl)
+      }
+    ([], []) => { true }
+    (_, _) => { false }
+  }
+}
+
+impl BitAnd for Type with land(s, t) { // greatest lower bound (meet)
+  match(s, t) {
+    (TyFun(xs, v, p), TyFun(xt, w, q)) => 
+      if (xs == xt) { TyFun(xs, v.zip(w).map(z => z.0 | z.1), p & q) } else { TyBot }
+    (s, t) => {
+      if (subtype(s, t)) { s }
+      else if (subtype(t, s)) { t }
+      else { TyBot }
+    }
+  }
+}
+
+impl BitOr for Type with lor(s, t) { // least upper bound (join)
+  match (s, t) {
+    (TyFun(xs, v, p), TyFun(xt, w, q)) => 
+      if (xs == xt) { TyFun(xs, v.zip(w).map(z => z.0 & z.1), p | q) } else { TyTop }
+    (s, t) => {
+      if (subtype(s, t)) { t }
+      else if (subtype(t, s)) { s }
+      else { TyTop }
+    }
+  }
+}
+
+// Core rules
+// TBD
+
+// substitution: [T~/X~]
+fn mk_subst(vars: Array[Var], typs: Array[Type]) -> Map[Var, Type] {
+  Map::from_array(vars.zip(typs))
+}
+
+// apply substitution [T~/X~]R
+fn Type::app_subst(self: Self, subst: Map[Var, Type]) -> Type {
+  match self {
+    TyVar(v) => subst.get(v).unwrap_or(self)
+    TyFun(xs, ss, t) => {
+      let fs = subst.iter().filter(kv => !xs.contains(kv.0)) |> Map::from_iter
+      let new_ss = ss.map(s => s.app_subst(fs))
+      let new_t = t.app_subst(fs)
+      TyFun(xs, new_ss, new_t)
+    }
+    _ as t => t
+  }
+}
+
+// Promotion S ↑v T
+fn Type::promote(self: Self, v: Set[Var]) -> Type {
+  match self {
+    TyVar(tv) => {
+      if (v.contains(tv)) { TyTop } else { self }
+    }
+    TyFun(xs, ss, t) => {
+      let new_v = v.iter().filter(vi => !xs.contains(vi)) |> Set::from_iter
+      let new_ss = ss.map(s => s.demote(new_v))
+      let new_t = t.promote(new_v)
+      TyFun(xs, new_ss, new_t)
+    }
+    _ as t => t
+  }
+}
+
+// Demotion S ↓v T
+fn Type::demote(self: Self, v: Set[Var]) -> Type {
+  match self {
+    TyVar(tv) => {
+      if (v.contains(tv)) { TyBot } else { self }
+    }
+    TyFun(xs, ss, t) => {
+      let new_v = v.iter().filter(vi => !xs.contains(vi)) |> Set::from_iter
+      let new_ss = ss.map(s => s.promote(new_v))
+      let new_t = t.demote(new_v)
+      TyFun(xs, new_ss, new_t)
+    }
+    _ as t => t
+  }
+}
+
+// Constraint
+struct Subtype {
+  lower: Type
+  upper: Type
+}
+struct Constraints(Map[Var, Subtype])
+
+fn Constraints::empty() -> Constraints {
+  Constraints(Map::new())
+}
+
+fn Constraints::intersect(self: Self, other: Constraints) -> Constraints {
+  let new_map = self.inner().copy()
+  for t in other.inner() {
+    let (k, { lower: s1, upper: s2 }) = t;
+    if (new_map.contains(k)) {
+      let { lower: o1, upper: o2 } = new_map.get(k).unwrap()
+      new_map[k] = Subtype::{ lower: o1 & s1, upper: o2 | s2 }
+    } else {
+      new_map[k] = Subtype::{ lower: s1, upper: s2 }
+    }
+  }
+  Constraints(new_map)
+}
+
+fn Constraints::set(self: Self, x: Var, rel: Subtype) -> Constraints {
+  let new_map = self.inner().copy();
+  new_map[x] = rel;
+  Constraints(new_map)
+}
+
+fn genConstraint(rel: Subtype, xs: Array[Var], v: Set[Var]) -> Constraints {
+  match rel {
+    { lower: TyBot, upper: TyTop } => Constraints::empty()
+    { lower: TyVar(x), upper: s } => { // x <: S, S ↑v T
+      if (xs.contains(x)) {
+        let t = s.demote(v);
+        Constraints::empty().set(x, Subtype::{ lower: TyBot, upper: t })
+      } else {
+        Constraints::empty()
+      }
+    }
+    { lower: s, upper: TyVar(x) } => { // S <: x, S ↓v T
+      if (xs.contains(x)) {
+        let t = s.promote(v);
+        Constraints::empty().set(x, Subtype::{ lower: t, upper: TyTop })
+      } else {
+        Constraints::empty()
+      }
+    }
+    { lower: TyFun(xa, sa, ta), upper: TyFun(xb, sb, tb) } => { // All(X~)S~ -> T <: All(Y~)S~ -> T
+      if (xa == xb) {
+        let c1 = sa.zip(sb).map(z => genConstraint(Subtype::{ lower: z.1, upper: z.0 }, xa, v))
+        let c2 = genConstraint(Subtype::{ lower: ta, upper: tb }, xa, v)
+        c1.fold((acc, elem) => elem.intersect(acc), init=c2)
+      } else {
+        Constraints::empty()
+      }
+    }
+    _ => Constraints::empty()
+  }
+}
+
+enum Variance {
+  Covariant
+  Contravariant
+  Invariant
+  Constant
+} derive(Show, Eq)
+
+fn Type::getVariance(self: Self, x: Var) -> Variance {
+  match self {
+    TyTop => Constant
+    TyBot => Constant
+    TyVar(v) => {
+      if (v == x) { Invariant } else { Constant }
+    }
+    TyFun(_, ss, t) => {
+      let var_ss = ss.map(s => s.getVariance(x))
+      let var_t = t.getVariance(x)
+      var_ss.fold((acc, v) => {
+        match (acc, v) {
+          (Constant, _) => v
+          (_, Constant) => acc
+          (Covariant, Covariant) => Covariant
+          (Contravariant, Contravariant) => Contravariant
+          (Covariant, Contravariant) => Invariant
+          (Contravariant, Covariant) => Invariant
+          (_, Invariant) => Invariant
+          (Invariant, _) => Invariant
+        }
+      }, init=var_t)
+    }
+  }
+}
+
+fn solve(self : Constraints, ty : Type) -> Map[Var, Type]? {
+  let subst = self.inner().iter().map(fn (p) {
+    let (x, rel) = p;
+    let l = rel.lower
+    let r = rel.upper
+    match ty.getVariance(x) {
+      Covariant | Constant => (x, Some(l))
+      Contravariant => (x, Some(r))
+      Invariant => if l == r { (x, Some(l)) } else { (x, None) }
+    }
+  })
+  if (subst.iter().all(kv => (kv.1 != None))) {
+    Some(subst.iter().map(kv => (kv.0, kv.1.unwrap())) |> Map::from_iter)
+  } else {
+    None
+  }
+}
+
+// Type context
+struct Context {
+  vars: Map[Var, Type]
+  tyvars: Set[Var]
+}
+
+fn Context::empty() -> Context {
+  { vars: Map::new(), tyvars: Set::new() }
+}
+  
+fn Context::addVars(self: Self, xt: Array[(Var, Type)]) -> Context {
+  for p in xt {
+    self.vars[p.0] = p.1;
+  }
+  self
+}
+
+fn Context::addTyVars(self: Self, xt: Array[Var]) -> Context {
+  for x in xt {
+    self.tyvars.add(x);
+  }
+  self
+}
+
+fn Context::getVar(self: Self, x: Var) -> Type? {
+  self.vars.get(x)
+}
+
+fn synthesis(expr: Expr, cxt: Context) -> Type { // infer the type of given expressions
+  match expr {
+    EVar(x) => cxt.getVar(x).unwrap_or(TyBot)
+    EAbs(xs, ts, body) => {
+      let new_cxt = cxt.addTyVars(xs).addVars(ts)
+      let bodyty = synthesis(body, new_cxt);
+      TyFun(xs, ts.map(xt => xt.1), bodyty)
+    }
+    EApp(f, ts, ps) => {
+      let fnty = synthesis(f, cxt);
+      match fnty {
+        TyFun(xs, ss, r) => {
+          let subst = mk_subst(xs, ts)
+          let paramsTy = ss.map(s => s.app_subst(subst))
+          let checkRes = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true)
+          if (checkRes) {
+            r.app_subst(subst)
+          } else {
+            TyBot
+          }
+        }
+        _ => TyBot
+      }
+    }
+    EAppI(f, ps) => { // Do not give type annotations
+      let fnty = synthesis(f, cxt);
+      match fnty {
+        TyFun(xs, ts, r) => {
+          let paramsTy = ps.map(p => synthesis(p, cxt))
+          let cs = paramsTy.zip(ts).map(z => genConstraint(Subtype::{ lower: z.0, upper: z.1 }, xs, Set::new()))
+          let constraints = cs.fold((acc: Constraints, c: Constraints) => acc.intersect(c), init=Constraints::empty())
+          let sigma = constraints.solve(r)
+          sigma.map(s => r.app_subst(s)).unwrap_or(TyBot)
+        }
+        _ => TyBot
+      }
+    }
+  }
+}
+
+fn check(expr: Expr, expTy: Type, cxt: Context) -> Bool {
+  true
+}
