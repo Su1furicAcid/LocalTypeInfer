@@ -290,77 +290,86 @@ fn Context::getVar(self: Self, x: Var) -> Type? {
   self.vars.get(x)
 }
 
-fn synthesis(expr: Expr, cxt: Context) -> Type { // infer the type of given expressions
+suberror SynthesisError
+
+fn synthesis(expr: Expr, cxt: Context) -> Type raise { // infer the type of given expressions
   match expr {
-    EVar(x) => cxt.getVar(x).unwrap_or(TyBot)
-    EAbs(xs, ts, body) => {
-      let new_cxt = cxt.addTyVars(xs).addVars(ts)
-      let bodyty = synthesis(body, new_cxt);
-      TyFun(xs, ts.map(xt => xt.1), bodyty)
+    EVar(x) => match cxt.getVar(x) {
+      Some(t) => t // Gamma -> x => T
+      None => raise SynthesisError
     }
-    EApp(f, ts, ps) => {
-      let fnty = synthesis(f, cxt);
+    EAbs(xs, ts, body) => { // fun[X~](x~:T~)e
+      let new_cxt = cxt.addTyVars(xs).addVars(ts) // Gamma, X~, x~:T~
+      let bodyTy = synthesis(body, new_cxt); // Gamma, X~, x~:T~ -> e => R
+      TyFun(xs, ts.map(xt => xt.1), bodyTy) // Gamma, X~, x~:T~ -> e => R -> fun[X~](x~:T~)e => All(X~)T~ -> R
+    }
+    EApp(f, ts, ps) => { // f[T~](e~)
+      let fnty = synthesis(f, cxt); // Gamma -> f => All(X~)S~ -> R
       match fnty {
-        TyFun(xs, ss, r) => {
-          let subst = mk_subst(xs, ts)
-          let paramsTy = ss.map(s => s.app_subst(subst))
-          let checkRes = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true)
+        TyFun(xs, ss, r) => { // All(X~)S~ -> R
+          let subst = mk_subst(xs, ts) // [T~/X~]
+          let paramsTy = ss.map(s => s.app_subst(subst)) // [T~/X~]S~
+          let checkRes = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true) // Gamma -> e~ <= [T~/X~]S~, checking function all is valid
           if (checkRes) {
-            r.app_subst(subst)
+            r.app_subst(subst) // Gamma -> e[T~]e~ => [T~/X~]R
           } else {
-            TyBot
+            raise SynthesisError
           }
         }
-        _ => TyBot
+        _ => raise SynthesisError
       }
     }
-    EAppI(f, ps) => { // Do not give type annotations
-      let fnty = synthesis(f, cxt);
+    EAppI(f, ps) => { // f(e~) Do not give type annotations, inference, QI DONG!
+      let fnty = synthesis(f, cxt); // Gamma -> f => All(X~)S~ -> R
       match fnty {
-        TyFun(xs, ts, r) => {
-          let paramsTy = ps.map(p => synthesis(p, cxt))
-          let cs = paramsTy.zip(ts).map(z => genConstraint(Subtype::{ lower: z.0, upper: z.1 }, xs, Set::new()))
-          let constraints = cs.fold((acc: Constraints, c: Constraints) => acc.intersect(c), init=Constraints::empty())
-          let sigma = constraints.solve(r)
-          sigma.map(s => r.app_subst(s)).unwrap_or(TyBot)
-        }
-        _ => TyBot
+        TyFun(xs, ts, r) => { // All(X~)S~ -> R
+          let paramsTy = ps.map(p => synthesis(p, cxt)) // Get the type of arguments
+          let cs = paramsTy.zip(ts).map(z => genConstraint(Subtype::{ lower: z.0, upper: z.1 }, xs, Set::new())) // Type of arguments should be subtype of params
+          let constraints = cs.fold((acc: Constraints, c: Constraints) => acc.intersect(c), init=Constraints::empty()) // Generate constraints and merge them
+          let sigma = constraints.solve(r) // Solve the constraints, get a substitution(ans of missing type arguments)
+          sigma.map(s => r.app_subst(s)).unwrap_or(TyBot) // Gamma -> f(e~) => [sigma]R
+        } // In a word, using types of arguments to infer the missing type arguments(annotations)
+        _ => raise SynthesisError
       }
     }
-    _ => TyBot
+    _ => raise SynthesisError
   }
 }
 
-fn check(expr: Expr, expTy: Type, cxt: Context) -> Bool {
+fn check(expr: Expr, expTy: Type, cxt: Context) -> Bool raise {
   match (expr, expTy) {
-    (EVar(v), t) => subtype(cxt.getVar(v).unwrap_or(TyBot), t)
-    (EAbs(xs, ts, body), TyFun(e_xs, e_ts, r)) => {
+    (EVar(v), t) => 
+      match cxt.getVar(v) {
+        Some(s) => subtype(s, t) // Gamma -> x <= T if Gamma -> x => S and S <: T
+        None => false
+      }
+    (EAbs(xs, ts, body), TyFun(e_xs, e_ts, r)) => { // Check: fun[X~](x~:T~)e All(X~)T~ -> R
       if (xs == e_xs) {
         subtypes(e_ts, ts.map(t => t.1)) && check(body, r, cxt.addTyVars(xs).addVars(ts))
       } else {
         false
       }
     }
-    (EAbsI(xs, ts, body), TyFun(e_xs, e_ts, r)) => {
+    (EAbsI(xs, ts, body), TyFun(e_xs, e_ts, r)) => { // Check: fun[X~](x~)e All(X~)T~ -> R
       if (xs == e_xs) {
         check(body, r, cxt.addTyVars(xs).addVars(xs.zip(e_ts).map(z => (z.0, z.1))))
       } else {
         false
       }
     }
-    (EApp(f, ts, ps), t) => {
-      let fnty = synthesis(f, cxt);
+    (EApp(f, ts, ps), t) => { // Check: f[T~](e~) T
+      let fnty = synthesis(f, cxt); // f => All(X~)S~ -> R
       match fnty {
         TyFun(xs, ss, r) => {
-          let subst = mk_subst(xs, ts)
-          let paramsTy = ss.map(s => s.app_subst(subst))
-          let checkRes = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true)
-          checkRes && subtype(r.app_subst(subst), t)
+          let subst = mk_subst(xs, ts) // [T~/X~]
+          let paramsTy = ss.map(s => s.app_subst(subst)) // [T~/X~]S~ 
+          let checkParams = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true)
+          checkParams && subtype(r.app_subst(subst), t) // [T~/X~]R <: T
         }
         _ => false
       }
     }
-    (EAppI(f, ps), t) => {
+    (EAppI(f, ps), t) => { // Check: f(e~) T
       let fnty = synthesis(f, cxt);
       match fnty {
         TyFun(xs, ss, r) => {
