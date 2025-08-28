@@ -1,3 +1,4 @@
+// Implementation of type variables
 struct Var {
   name: String
 } derive(Show, Eq, Hash)
@@ -8,10 +9,10 @@ struct Var {
 //         Bot
 //         All(X~)T~ -> T
 enum Type {
-  TyVar(Var)
-  TyTop
-  TyBot
-  TyFun(Array[Var], Array[Type], Type)
+  TyVar(Var) // Type variable
+  TyTop // Top
+  TyBot // Bottom
+  TyFun(Array[Var], Array[Type], Type) // Function type: ALl(X~)T~ -> R
 } derive(Show, Eq, Hash)
 
 // Expr ::= 
@@ -19,22 +20,25 @@ enum Type {
 //         fun[X~](x~:T~)e
 //         e[T~](e~)
 enum Expr {
-  EVar(Var)
-  EAbs(Array[Var], Array[(Var, Type)], Expr)
-  EAbsI(Array[Var], Array[Var], Expr)
-  EApp(Expr, Array[Type], Array[Expr])
-  EAppI(Expr, Array[Expr]) // Ignore type variables
+  EVar(Var) // Variable
+  EAbs(Array[Var], Array[(Var, Type)], Expr) // Abstraction: fun[X~](x~:T~)e
+  EAbsI(Array[Var], Array[Var], Expr) // Abstraction without parameter types: fun[X~](x~)e (Type of parameter should be inferred via context)
+  EApp(Expr, Array[Type], Array[Expr]) // Application: e[T~](e~)
+  EAppI(Expr, Array[Expr]) // Application without type arguments: e(e~) (Type arguments should be inferred via context)
 } derive(Show, Eq, Hash)
 
+// Check subtyping
 fn subtype(x: Type, y: Type) -> Bool {
   match (x, y) {
-    (_, TyTop) => true // T <: Top
-    (TyBot, _) => true // Bot <: T
-    (TyFun(_, r, s), TyFun(_, t, u)) => subtype(s, u) && subtypes(t, r) // S <: U, T~ <: R~ then All(X~)R~ -> S <: All(X~)T~ -> U 
+    (_, TyTop) => true // T <: Top (S-Top)
+    (TyBot, _) => true // Bot <: T (S-Bot)
+    (TyVar(a), TyVar(b)) => a == b // X <: X (S-Refl)
+    (TyFun(_, r, s), TyFun(_, t, u)) => subtype(s, u) && subtypes(t, r) // S <: U, T~ <: R~ then All(X~)R~ -> S <: All(X~)T~ -> U, (S-Fun) 
     _ => false
   }
 }
 
+// Assistant function, check subtyping between arrays
 fn subtypes(x: Array[Type], y: Array[Type]) -> Bool {
   if (x.length() != y.length()) { return false }
   loop (x[:], y[:]) {
@@ -47,7 +51,8 @@ fn subtypes(x: Array[Type], y: Array[Type]) -> Bool {
   }
 }
 
-impl BitAnd for Type with land(s, t) { // greatest lower bound (meet)
+// Calculate greatest lower bound (meet) between 2 types: &
+impl BitAnd for Type with land(s, t) {
   match(s, t) {
     (TyFun(xs, v, p), TyFun(xt, w, q)) => 
       if (xs == xt) { TyFun(xs, v.zip(w).map(z => z.0 | z.1), p & q) } else { TyBot }
@@ -59,7 +64,8 @@ impl BitAnd for Type with land(s, t) { // greatest lower bound (meet)
   }
 }
 
-impl BitOr for Type with lor(s, t) { // least upper bound (join)
+// Calculate least upper bound (join) between 2 types: |
+impl BitOr for Type with lor(s, t) {
   match (s, t) {
     (TyFun(xs, v, p), TyFun(xt, w, q)) => 
       if (xs == xt) { TyFun(xs, v.zip(w).map(z => z.0 & z.1), p | q) } else { TyTop }
@@ -72,7 +78,9 @@ impl BitOr for Type with lor(s, t) { // least upper bound (join)
 }
 
 // Core rules
-// TBD
+// The core rules for subtyping indicate that when a type assertion should be added into the context.
+// However, we are implementing "Local Type Inference", so these rules will be updated to achieve the goals.
+// We meet substitution here.
 
 // substitution: [T~/X~]
 fn mk_subst(vars: Array[Var], typs: Array[Type]) -> Map[Var, Type] {
@@ -83,10 +91,13 @@ fn mk_subst(vars: Array[Var], typs: Array[Type]) -> Map[Var, Type] {
 fn Type::app_subst(self: Self, subst: Map[Var, Type]) -> Type {
   match self {
     TyVar(v) => subst.get(v).unwrap_or(self)
-    TyFun(xs, ss, t) => {
-      let fs = subst.iter().filter(kv => !xs.contains(kv.0)) |> Map::from_iter
-      let new_ss = ss.map(s => s.app_subst(fs))
-      let new_t = t.app_subst(fs)
+    TyFun(xs, ss, t) => { // All(X~)S~ -> T
+      // Substitution means that we replace some type variables with concrete types
+      // In function type, X~ are the type variables bounding the function, which cannot be substituted
+      // So we should rename them first, which equals to ignoring them
+      let ts = subst.iter().filter(kv => !xs.contains(kv.0)) |> Map::from_iter
+      let new_ss = ss.map(s => s.app_subst(ts))
+      let new_t = t.app_subst(ts)
       TyFun(xs, new_ss, new_t)
     }
     _ as t => t
@@ -100,12 +111,13 @@ fn Type::promote(self: Self, v: Set[Var]) -> Type {
       if (v.contains(tv)) { TyTop } else { self }
     }
     TyFun(xs, ss, t) => {
+      // Same as applying substitution
       let new_v = v.iter().filter(vi => !xs.contains(vi)) |> Set::from_iter
       let new_ss = ss.map(s => s.demote(new_v))
       let new_t = t.promote(new_v)
       TyFun(xs, new_ss, new_t)
     }
-    _ as t => t
+    _ as t => t // (VU-Top and VU-Bot)
   }
 }
 
@@ -126,6 +138,7 @@ fn Type::demote(self: Self, v: Set[Var]) -> Type {
 }
 
 // Constraint
+// A constraint is a map: (Xi, (Si, Ti)) means Si <: Xi <: Ti
 struct Subtype {
   lower: Type
   upper: Type
@@ -136,49 +149,58 @@ fn Constraints::empty() -> Constraints {
   Constraints(Map::new())
 }
 
+// Merge two constraints
 fn Constraints::intersect(self: Self, other: Constraints) -> Constraints {
   let new_map = self.inner().copy()
   for t in other.inner() {
     let (k, { lower: s1, upper: s2 }) = t;
     if (new_map.contains(k)) {
       let { lower: o1, upper: o2 } = new_map.get(k).unwrap()
-      new_map[k] = Subtype::{ lower: o1 & s1, upper: o2 | s2 }
+      new_map[k] = { lower: o1 & s1, upper: o2 | s2 }
     } else {
-      new_map[k] = Subtype::{ lower: s1, upper: s2 }
+      new_map[k] = { lower: s1, upper: s2 }
     }
   }
   Constraints(new_map)
 }
 
+// Add a constraint
 fn Constraints::set(self: Self, x: Var, rel: Subtype) -> Constraints {
   let new_map = self.inner().copy();
   new_map[x] = rel;
   Constraints(new_map)
 }
 
+// Every subtyping relations like S <: T which exists in program may have an effect on type variables X~
 fn genConstraint(rel: Subtype, xs: Array[Var], v: Set[Var]) -> Constraints {
   match rel {
+    // Bot <: Top implies no constraints, it is trivial
     { lower: TyBot, upper: TyTop } => Constraints::empty()
+    // X <: S implies constraints on X
     { lower: TyVar(x), upper: s } => { // x <: S, S ↑v T
       if (xs.contains(x)) {
         let t = s.demote(v);
-        Constraints::empty().set(x, Subtype::{ lower: TyBot, upper: t })
+        Constraints::empty().set(x, { lower: TyBot, upper: t })
       } else {
         Constraints::empty()
       }
     }
+    // S <: X, same as X <: S
     { lower: s, upper: TyVar(x) } => { // S <: x, S ↓v T
       if (xs.contains(x)) {
         let t = s.promote(v);
-        Constraints::empty().set(x, Subtype::{ lower: t, upper: TyTop })
+        Constraints::empty().set(x, { lower: t, upper: TyTop })
       } else {
         Constraints::empty()
       }
     }
+    // All(X~)S~ -> T1 <: All(Y~)S~ -> T2
+    // Means Y~ <: X~, T1 <: T2
+    // May affect every type variable in X~(or Y~)
     { lower: TyFun(xa, sa, ta), upper: TyFun(xb, sb, tb) } => { // All(X~)S~ -> T <: All(Y~)S~ -> T
       if (xa == xb) {
-        let c1 = sa.zip(sb).map(z => genConstraint(Subtype::{ lower: z.1, upper: z.0 }, xa, v))
-        let c2 = genConstraint(Subtype::{ lower: ta, upper: tb }, xa, v)
+        let c1 = sa.zip(sb).map(z => genConstraint({ lower: z.1, upper: z.0 }, xa, v))
+        let c2 = genConstraint({ lower: ta, upper: tb }, xa, v)
         c1.fold((acc, elem) => elem.intersect(acc), init=c2)
       } else {
         Constraints::empty()
@@ -188,6 +210,7 @@ fn genConstraint(rel: Subtype, xs: Array[Var], v: Set[Var]) -> Constraints {
   }
 }
 
+// Variance solve the problem of choosing the upper bound or lower bound of a constrained type variable
 enum Variance {
   Covariant
   Contravariant
