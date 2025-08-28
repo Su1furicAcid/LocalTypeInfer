@@ -21,8 +21,9 @@ enum Type {
 enum Expr {
   EVar(Var)
   EAbs(Array[Var], Array[(Var, Type)], Expr)
+  EAbsI(Array[Var], Array[Var], Expr)
   EApp(Expr, Array[Type], Array[Expr])
-  EAppI(Expr, Array[Expr]) 
+  EAppI(Expr, Array[Expr]) // Ignore type variables
 } derive(Show, Eq, Hash)
 
 fn subtype(x: Type, y: Type) -> Bool {
@@ -303,9 +304,52 @@ fn synthesis(expr: Expr, cxt: Context) -> Type { // infer the type of given expr
         _ => TyBot
       }
     }
+    _ => TyBot
   }
 }
 
 fn check(expr: Expr, expTy: Type, cxt: Context) -> Bool {
-  true
+  match (expr, expTy) {
+    (EVar(v), t) => subtype(cxt.getVar(v).unwrap_or(TyBot), t)
+    (EAbs(xs, ts, body), TyFun(e_xs, e_ts, r)) => {
+      if (xs == e_xs) {
+        subtypes(e_ts, ts.map(t => t.1)) && check(body, r, cxt.addTyVars(xs).addVars(ts))
+      } else {
+        false
+      }
+    }
+    (EAbsI(xs, ts, body), TyFun(e_xs, e_ts, r)) => {
+      if (xs == e_xs) {
+        check(body, r, cxt.addTyVars(xs).addVars(xs.zip(e_ts).map(z => (z.0, z.1))))
+      } else {
+        false
+      }
+    }
+    (EApp(f, ts, ps), t) => {
+      let fnty = synthesis(f, cxt);
+      match fnty {
+        TyFun(xs, ss, r) => {
+          let subst = mk_subst(xs, ts)
+          let paramsTy = ss.map(s => s.app_subst(subst))
+          let checkRes = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true)
+          checkRes && subtype(r.app_subst(subst), t)
+        }
+        _ => false
+      }
+    }
+    (EAppI(f, ps), t) => {
+      let fnty = synthesis(f, cxt);
+      match fnty {
+        TyFun(xs, ss, r) => {
+          let paramsTy = ps.map(p => synthesis(p, cxt))
+          let cs = paramsTy.zip(ss).map(z => genConstraint(Subtype::{ lower: z.0, upper: z.1 }, xs, Set::new()))
+          let constraints = cs.fold((acc: Constraints, c: Constraints) => acc.intersect(c), init=Constraints::empty())
+          let sigma = constraints.solve(r)
+          sigma.map(s => subtype(r.app_subst(s), t)).unwrap_or(false)
+        }
+        _ => false
+      }
+    }
+    _ => false
+  }
 }
