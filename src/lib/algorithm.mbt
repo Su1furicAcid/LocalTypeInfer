@@ -1,5 +1,5 @@
-// Implementation of type variables
-struct Var {
+// Implementation of variables(expr variables and type variables share this definition)
+pub struct Var {
   name: String
 } derive(Show, Eq, Hash)
 
@@ -8,7 +8,7 @@ struct Var {
 //         Top
 //         Bot
 //         All(X~)T~ -> T
-enum Type {
+pub enum Type {
   TyVar(Var) // Type variable
   TyTop // Top
   TyBot // Bottom
@@ -19,12 +19,13 @@ enum Type {
 //         X
 //         fun[X~](x~:T~)e
 //         e[T~](e~)
-enum Expr {
+pub enum Expr {
   EVar(Var) // Variable
   EAbs(Array[Var], Array[(Var, Type)], Expr) // Abstraction: fun[X~](x~:T~)e
   EAbsI(Array[Var], Array[Var], Expr) // Abstraction without parameter types: fun[X~](x~)e (Type of parameter should be inferred via context)
   EApp(Expr, Array[Type], Array[Expr]) // Application: e[T~](e~)
   EAppI(Expr, Array[Expr]) // Application without type arguments: e(e~) (Type arguments should be inferred via context)
+  ELet(Var, Expr, Expr) // let x = e1 in e2
 } derive(Show, Eq, Hash)
 
 // Check subtyping
@@ -332,6 +333,11 @@ fn synthesis(expr: Expr, cxt: Context) -> Type raise { // infer the type of give
         _ => raise SynthesisError
       }
     }
+    ELet(x, e1, e2) => {
+      let e1Ty = synthesis(e1, cxt);
+      let e2Ty = synthesis(e2, cxt.addVars([(x, e1Ty)]));
+      e2Ty
+    }
     _ => raise SynthesisError
   }
 }
@@ -366,6 +372,7 @@ fn check(expr: Expr, expTy: Type, cxt: Context) -> Bool raise {
           let checkParams = ps.zip(paramsTy).fold((acc, z) => acc && check(z.0, z.1, cxt), init=true)
           checkParams && subtype(r.app_subst(subst), t) // [T~/X~]R <: T
         }
+        TyBot => true
         _ => false
       }
     }
@@ -379,8 +386,13 @@ fn check(expr: Expr, expTy: Type, cxt: Context) -> Bool raise {
           let sigma = constraints.solve(r)
           sigma.map(s => subtype(r.app_subst(s), t)).unwrap_or(false)
         }
+        TyBot => true
         _ => false
       }
+    }
+    (ELet(x, e1, e2), t) => {
+      let e1Ty = synthesis(e1, cxt);
+      check(e2, t, cxt.addVars([(x, e1Ty)]))
     }
     _ => false
   }
